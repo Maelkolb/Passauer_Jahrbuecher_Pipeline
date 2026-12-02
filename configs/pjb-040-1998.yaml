@@ -1,0 +1,10 @@
+source_path: "/home/karem/Passauer_Jahrbuch/2026-08-04_16-33_XL_1998_finished"
+volume_number: 40
+volume_number_roman: "XL"
+volume_year: 1998
+output_root: "/home/karem/pjb_output"
+ocr:
+  method: "vllm"
+  vllm_url: "http://localhost:8000/v1"
+  model: "datalab-to/chandra"
+  batch_size: 1

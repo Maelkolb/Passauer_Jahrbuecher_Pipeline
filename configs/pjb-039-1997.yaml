@@ -1,0 +1,10 @@
+source_path: "/home/karem/Passauer_Jahrbuch/2026-08-26_17-28_XXXIX_1997_finished"
+volume_number: 39
+volume_number_roman: "XXXIX"
+volume_year: 1997
+output_root: "/home/karem/pjb_output"
+ocr:
+  method: "vllm"
+  vllm_url: "http://localhost:8000/v1"
+  model: "datalab-to/chandra"
+  batch_size: 1

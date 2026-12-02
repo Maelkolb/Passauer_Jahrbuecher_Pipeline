@@ -1,0 +1,10 @@
+source_path: "/home/karem/Passauer_Jahrbuch/2026-05-28_14-39_XLIII_2001_finished"
+volume_number: 43
+volume_number_roman: "XLIII"
+volume_year: 2001
+output_root: "/home/karem/pjb_output"
+ocr:
+  method: "vllm"
+  vllm_url: "http://localhost:8000/v1"
+  model: "datalab-to/chandra"
+  batch_size: 1
