@@ -48,4 +48,5 @@ pjb_pipeline = [
     "../assets/edition.js",
     "wiki_templates/*.md",
     "data/*.txt",
+    "data/*.tsv",
 ]

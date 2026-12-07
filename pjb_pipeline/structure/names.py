@@ -86,7 +86,7 @@ _EDITOR_ROLES = {"Hg.", "Hgg.", "Hrsg.", "Hrsgg.", "Bearb.", "bearb.", "ed.", "e
 
 # Separators between persons inside one name list.
 _JOIN_SPLIT = re.compile(
-    r"\s*/\s*|\s*;\s*|\s+und\s+|\s+u\.\s+|\s*&\s*|\s+and\s+"
+    r"\s*/\s*|\s*;\s*|\s+und\s+|\s+u\.\s+|\s*&\s*|\s+and\s+|\s+[–—]\s+"
     r"|\s+unter\s+Mitwirkung\s+von\s+|\s+in\s+Zusammenarbeit\s+mit\s+"
 )
 
@@ -173,6 +173,12 @@ def _tokens(s: str) -> List[str]:
     return [t for t in re.split(r"\s+", s.strip()) if t]
 
 
+# Religious-order and similar suffixes: "OSB", "O. Praem.", "SDS", "SJ".
+_ORDER_SUFFIX = re.compile(
+    r"(?:,?\s+(?:OSB|O\.\s?S\.\s?B\.|O\.\s?Praem\.?|OPraem|SDS|S\.\s?D\.\s?S\.|SJ|S\.\s?J\.|SDB|S\.\s?D\.\s?B\.|OFM(?:\s?Cap\.?)?|OSA|OCist|O\.\s?Cist\.?|CSsR|OP|MSF|SVD)\.?)+\s*$",
+    re.I)
+
+
 def clean_name(s: str) -> str:
     """Drop honorifics, role markers, "†" and stray punctuation around a
     name; nobiliary particles inside a name are lower-cased ("Marc Von
@@ -181,6 +187,8 @@ def clean_name(s: str) -> str:
     s = _HONORIFIC_RE.sub("", s)
     s = re.sub(r"^(?:Frau|Herr|Fr\.|Hr\.)\s+", "", s.strip())
     s = s.replace("†", " ")
+    s = _ORDER_SUFFIX.sub("", s)
+    s = re.sub(r"^P\.\s+(?=[A-ZÄÖÜ][a-zäöüß]{2,}\s+\S)", "", s.strip())   # "P. Norbert Backmund" (Pater)
     s = re.sub(r"\s+", " ", s).strip(" ,.;:")
     toks = s.split(" ")
     for k in range(1, len(toks) - 1):
@@ -279,6 +287,7 @@ def parse_name_list(
     text = _ROLE_RE.sub(" ", text)
     text = _HONORIFIC_RE.sub("", text)
     text = text.replace("†", " ")
+    text = re.sub(r"\s+u\.\s?a\.(?=\s|$)", " ", text)    # "Max Udo Kasparek u. a." (et al.)
     text = re.sub(r"\s+", " ", text).strip(" ,.;:")
     if not text:
         return None
@@ -349,10 +358,20 @@ class EntryParse:
 _TRAILING_PAREN = re.compile(r"\(\s*(?P<inner>[^()]{2,90}?)\s*\)\s*\.?\s*$")
 
 
+# "(II. Teil)", "(Fortsetzung)", "(Schluß)": part labels, no reviewer.
+_PART_LABEL = re.compile(
+    r"\b(?:Teil|Teile|Folge|Fortsetzung|Forts\.|Schlu(?:ß|ss)|Nachtrag|Band|Bd\.|Heft|Lieferung)\b"
+    r"|^[IVXL]+\.?$|^[IVXL]+\.?\s", re.I)
+
+
 def _reviewer_list(inner: str, given: Set[str], known: Optional[Set[str]]) -> Optional[List[str]]:
     inner = inner.strip()
     if not inner or inner[0] in "=0123456789" or inner.startswith("Hg") or inner.startswith("Hrsg"):
         return None
+    if _PART_LABEL.search(inner):
+        return None
+    if re.fullmatch(r"[A-ZÄÖÜ]{2,6}", inner):
+        return None   # "(NDB)", "(BayHStA)"-style source sigla
     if re.search(r"\d", inner):
         return None
     nl = parse_name_list(inner, given, strict=False, known=known,
@@ -388,7 +407,8 @@ def _split_comma_form(
         if nl is not None and _title_ok(m.group("title")):
             return nl, m.group("title").strip()
 
-    chunks = [c for c in re.split(r",\s+", text)]
+    chunks = [c for c in re.split(r",\s+", text)
+              if not _ORDER_SUFFIX.fullmatch(" " + c.strip())]   # "…, O. Praem., Title"
     if len(chunks) < 2:
         return None
     names: List[str] = []
@@ -503,6 +523,7 @@ def split_entry(
     t = re.sub(r"\s+", " ", text or "").strip()
     if not t:
         return EntryParse(title="")
+    t = titlecase_caps_surnames(t)
 
     # 1) Reviewer parenthetical at the end: "Book citation (Reviewer)"
     m = _TRAILING_PAREN.search(t) if allow_review else None
@@ -551,7 +572,7 @@ def split_entry(
 
     # 4) Author named at the end: "Nachruf auf Willibald Ernst von Walter Hartinger"
     tv = _TRAILING_VON.search(t)
-    if tv:
+    if tv and re.match(r"^(?:Nachruf|In memoriam|Zum Gedenken|Gedenkrede|Laudatio|Würdigung|Ansprache|Grußwort|Rede)\b", t, re.I):
         nl = parse_name_list(tv.group("name"), given, strict=True, known=known,
                              comma_is_separator=False)
         if nl is not None:
@@ -575,11 +596,69 @@ def _titlecase_word(w: str) -> str:
 
 def titlecase_name(s: str) -> str:
     """"HANS-WERNER EROMS" → "Hans-Werner Eroms", "MARC VON KNORRING" →
-    "Marc von Knorring". Mixed-case input is returned unchanged."""
-    letters = [c for c in s if c.isalpha()]
+    "Marc von Knorring", "GERALD KAINZ/ARMIN RATUSNY" → "Gerald Kainz/Armin
+    Ratusny". Mixed-case input is returned unchanged; joining words ("und")
+    do not count."""
+    words = re.split(r"(\s+|/)", s)
+    letters = [c for w in words if w.lower() not in ("und", "u.", "and")
+               for c in w if c.isalpha()]
     if letters and not all(c.isupper() for c in letters):
         return s
-    return " ".join(_titlecase_word(w) for w in s.split())
+    return "".join(_titlecase_word(w) if w.strip() and w != "/" else w for w in words)
+
+
+_UC = "A-ZÄÖÜÀ-ÖØ-ÞĀ-Ž"   # Latin capitals incl. "Š", "Č", "Ž"
+_CAPS_WORD = re.compile(rf"(?<!\w)[{_UC}][{_UC}ß]+(?:-[{_UC}][{_UC}ß]+)*(?!\w)")
+
+
+def titlecase_caps_surnames(text: str) -> str:
+    """"Josef OSWALD, Title" → "Josef Oswald, Title".
+
+    The TOCs of the early volumes set the surname in capitals. Only the
+    name list in front of the first comma or colon is touched, and only
+    when it also holds a mixed-case word or an initial (a given name), so
+    an all-caps heading ("HEIMATLICHES SCHRIFTTUM") stays as it is.
+    """
+    m = re.match(r"^([^,:()]{3,80}?)(\s*(?:\(\s*†\s*\))?\s*[,:].*)$", text)
+    if not m:
+        return text
+    head = m.group(1)
+    caps = _CAPS_WORD.findall(head)
+    if not caps:
+        return text
+    words = head.replace("/", " ").split()
+    mixed = [w for w in words if w[:1].isupper() and not _CAPS_WORD.fullmatch(w)]
+    if not mixed:
+        # "JOSEF OSWALD, Die Gedichte …": an all-caps name list of at most
+        # four words per person in front of a mixed-case title
+        rest = m.group(2).lstrip(" ,:")
+        persons = [p for p in re.split(r"\s*/\s*|\s+[–—-]\s+|\s+UND\s+", head) if p]
+        if not (_title_ok(rest) and any(c.islower() for c in rest[:40])
+                and all(1 <= len(p.split()) <= 4 for p in persons)
+                and len(caps) <= 4 * len(persons)):
+            return text
+    elif len(caps) > 4:
+        return text
+    head = _CAPS_WORD.sub(lambda c: c.group(0) if len(c.group(0)) <= 2 else _titlecase_word(c.group(0)), head)
+    return head + m.group(2)
+
+
+def loose_name_prefix(text: str) -> Optional[Tuple[List[str], str]]:
+    """Names in front of the first comma that only *look* like names
+    ("Viggo Lisz", "Amalia Barigozzi Brini") — given names missing from the
+    lexicon. The caller must confirm them (byline, running head)."""
+    t = titlecase_caps_surnames(re.sub(r"\s+", " ", text or "").strip())
+    m = re.match(r"^([^,:()]{3,90}?)(?:\s*\(\s*†\s*\))?\s*[,:]\s+(.+)$", t)
+    if not m or not _title_ok(m.group(2)):
+        return None
+    nl = parse_name_list(m.group(1), set(), strict=False, comma_is_separator=False)
+    if not nl or not nl.names:
+        return None
+    for n in nl.names:
+        toks = [x for x in _tokens(n) if x.lower() not in PARTICLES]
+        if len(toks) < 2 or not _plausible_given(toks[0]) or toks[0].lower() in _TITLE_STARTERS:
+            return None
+    return nl.names, m.group(2).strip()
 
 
 def parse_byline(text: str, given: Set[str]) -> Optional[List[str]]:
@@ -588,8 +667,11 @@ def parse_byline(text: str, given: Set[str]) -> Optional[List[str]]:
     if not t or len(t) > 160:
         return None
     t = re.sub(r"^(?:von|by)\s+", "", t, flags=re.I)
-    t = re.sub(r"\s+UND\s+", " und ", t)
+    t = re.sub(r"\s*(?:\d{1,2}\)|\*+|\(\d{1,2}\))\s*$", "", t)     # "ERICH DONAUBAUER 1)"
+    t = _ORDER_SUFFIX.sub("", t)
+    t = re.sub(r"\s+-\s+", " – ", t)                                   # "A B - C D"
     t = titlecase_name(t)
+    t = re.sub(r"\s+(?:UND|Und)\s+", " und ", t)
     nl = parse_name_list(t, given, strict=False)
     if nl is None:
         return None
@@ -675,7 +757,17 @@ class NameResolver:
         if full not in lst:
             lst.append(full)
 
+    #: optional ``f(name) -> name`` tried when the volume's own names
+    #: cannot complete a name (the corpus person registry)
+    fallback = None
+
     def resolve(self, name: str) -> str:
+        out = self._resolve_local(name)
+        if out == name and self.fallback is not None:
+            out = self.fallback(name)
+        return out
+
+    def _resolve_local(self, name: str) -> str:
         """Complete an *incomplete* name from the known full names.
 
         Only a bare surname ("Heydenreuter", "von Knorring"), initials

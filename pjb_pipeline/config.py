@@ -122,6 +122,9 @@ class VolumeConfig:
     # --- Misc -------------------------------------------------------------
     # Set False to skip the (expensive) per-page region cropping step.
     crop_regions: bool = True
+    # Corpus person registry used to complete surname-only names: None =
+    # the packaged data/person_registry.tsv, a path = that file, False = off.
+    person_registry: Optional[object] = None
 
     # ---- derived properties --------------------------------------------
     def __post_init__(self):

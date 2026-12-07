@@ -198,6 +198,14 @@ def _fn_number(b: dict) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+# The head of a book review, set in small print in the review section:
+# "Harry Slapnicka, OBERÖSTERREICH – DIE POLITISCHE …" (author/editor
+# names, then the book title in capitals). Never a footnote.
+_REVIEW_CITATION = re.compile(
+    r"^(?![0-9*])[A-ZÄÖÜ][\w.’'\- ]{2,80}?(?:\s*\((?:Hrsg|Hg|Bearb)\.\))?\s*[,:]\s+"
+    r"[„»\"]?(?:[A-ZÄÖÜ0-9][A-ZÄÖÜß0-9\-–]{2,}[\s.,:;!?»«“\"'/–-]+){2,}")
+
+
 def reclassify_blocks(
     page: dict,
     typo: Typography,
@@ -276,7 +284,8 @@ def reclassify_blocks(
 
     body_size = [b for b in blocks if body_print(b)]
     fn_blocks = [b for b in blocks if b.get("type") == "footnote"]
-    small = [b for b in blocks if b.get("type") == "text" and small_print(b)]
+    small = [b for b in blocks if b.get("type") == "text" and small_print(b)
+             and not _REVIEW_CITATION.match((b.get("text") or "").strip())]
     if not small:
         return changes
 
