@@ -113,7 +113,7 @@ def printed_page_mapper(unified_pages: list, offset: int):
     good = []
     for i, (pdf, pr) in enumerate(pairs):
         off = pdf - pr
-        if abs(off - offset) > 30:
+        if abs(off - offset) > 60 or off < 0:
             continue
         agree = sum(1 for q_pdf, q_pr in pairs[max(0, i - 6): i + 7]
                     if q_pdf != pdf and abs(q_pdf - pdf) <= 4 and q_pdf - q_pr == off)
@@ -314,6 +314,13 @@ def _find_start(page: dict, entry: TocEntry, labels: Tuple[str, ...], given,
         if sc >= min_score and (best is None or sc + bonus > best[0] + 1e-9):
             best = (sc + bonus, i, sc, end)
     if best is None:
+        # A part without a heading of its own whose running head carries
+        # the title ("Eingegangene Bücher 2013/2014") starts at the top.
+        for b in blocks:
+            if (b["type"] == "page-header" and len(_norm_tokens(b.get("text") or "")) >= 2
+                    and _match_score(b.get("text") or "", target) >= 0.99 and len(target) >= 2
+                    and usable):
+                return {"index": usable[0], "title_index": None, "score": 1.0, "byline": None}
         # No title match: a byline naming the entry's author still marks
         # the start ("Mario Puhane" above a differently worded chronicle).
         if entry.authors and not entry.is_review:
@@ -403,9 +410,18 @@ def _split_page(page: dict, cuts: List[Tuple[int, str]], last_note_n: Dict[str, 
         if owner_of[i] is not None:
             body_by_art[owner_of[i]].append(b)
     from .layout import _fn_number
+    body_owners = [owner_of[i] for i, b in enumerate(blocks) if owner_of[i] is not None]
     for i, b in enumerate(blocks):
         if b["type"] in ("page-header", "page-footer"):
-            owner_of[i] = first_owner
+            # the running head belongs to the article at the top of the
+            # page, the foot line ("Passauer Jahrbuch 50/2008" on an
+            # article's first page) to the one at its bottom
+            if b["type"] == "page-footer" and body_owners:
+                owner_of[i] = body_owners[-1]
+            elif body_owners:
+                owner_of[i] = body_owners[0]
+            else:
+                owner_of[i] = first_owner
         elif b["type"] == "footnote":
             n = _fn_number(b)
             target = None
@@ -449,6 +465,14 @@ def _toc_driven(
     if offset is None:
         offset = infer_printed_page_offset(unified_pages)
     if offset is None:
+        # Plates inserted all through the volume (vol. 15: +17 … +38) leave
+        # no dominant offset; the local stamps still map every page, so
+        # take the most common offset only as the mapper's reference.
+        from collections import Counter
+        pairs = _scan_running_numbers(unified_pages)
+        if pairs:
+            offset = Counter(pdf - pr for pdf, pr in pairs).most_common(1)[0][0]
+    if offset is None:
         # Last resort: assume the first entry's printed page maps to the
         # first PDF page we processed.
         first_pdf = unified_pages[0]["page_num"]
@@ -478,6 +502,24 @@ def _toc_driven(
             if hit:
                 found = (pdf_page + delta, hit)
                 break
+        if not found and e.authors and not e.is_review:
+            # The TOC title may differ from the heading ("… IKON 2016/17"
+            # / "… Institut (August 2017 bis Juli 2018)"): a weaker match
+            # counts where the author's name stands as byline or running head.
+            from .names import surname_key
+            sk = {surname_key(n) for n in e.authors}
+            for delta in (0, 1, -1):
+                pg = by_pn.get(pdf_page + delta)
+                if pg is None:
+                    continue
+                signed = any(len(b.get("text") or "") <= 80 and any(
+                    _similar_key(t, k) for t in (_norm_tokens(b.get("text") or "")) for k in sk)
+                    for b in pg["blocks"] if b["type"] in ("page-header", "text", "section-header"))
+                if signed:
+                    hit = _find_start(pg, e, labels, given, min_score=0.45)
+                    if hit:
+                        found = (pdf_page + delta, hit)
+                        break
         if found:
             anchors.append({"entry": e, "page": found[0], "index": found[1]["index"],
                             "title_index": found[1]["title_index"],
@@ -489,6 +531,29 @@ def _toc_driven(
             idx = next((i for i, b in enumerate(pg["blocks"]) if b["type"] not in _NON_BODY), 0)
             anchors.append({"entry": e, "page": pdf_page, "index": idx, "title_index": None,
                             "byline": None, "matched": False, "order": order})
+    # A work with its own "Inhaltsübersicht" (the annual bibliography, a
+    # register) that the volume TOC does not list starts on that page.
+    for sub in getattr(toc, "subtocs", []) or []:
+        pn = sub.get("pdf_page")
+        if pn is None or pn not in by_pn:
+            continue
+        if any(abs(a["page"] - pn) <= 1 for a in anchors):
+            continue
+        from .names import parse_name_list
+        compiler = parse_name_list(sub.get("compiler") or "", given, strict=False)
+        e = TocEntry(raw_text=sub.get("title") or "", title=sub.get("title") or "Bibliographie",
+                     author=" / ".join(compiler.names) if compiler else "",
+                     authors=list(compiler.names) if compiler else [], page=None,
+                     section="Bibliographie")
+        hit = _find_start(by_pn[pn], e, labels, given, min_score=0.6)
+        idx = hit["index"] if hit else 0
+        anchors.append({"entry": e, "page": pn, "index": idx,
+                        "title_index": hit["title_index"] if hit else None,
+                        "title_end": (hit or {}).get("title_end"),
+                        "byline": None, "matched": bool(hit), "order": len(anchors)})
+
+    _confirm_loose_authors(anchors, by_pn)
+
     if not anchors:
         return None
 
@@ -532,7 +597,13 @@ def _toc_driven(
             anchor = _find_anchor_on_pdf_page(page, entry.title)
             if anchor and anchor.get("text"):
                 anchor_text = " ".join(anchor["text"].split()).rstrip(", .;:")
-                if len(anchor_text) >= len(title):
+                letters = [c for c in anchor_text if c.isalpha()]
+                caps_heading = len(letters) > 8 and all(c.isupper() for c in letters)
+                toc_letters = [c for c in title if c.isalpha()]
+                toc_caps = bool(toc_letters) and all(c.isupper() for c in toc_letters)
+                # an all-caps heading ("CHRONIK DES VEREINS …") does not
+                # replace the TOC's mixed-case title
+                if len(anchor_text) >= len(title) and (toc_caps or not caps_heading):
                     title = anchor_text
         authors = list(entry.authors or [])
         byline = a.get("byline") or []
@@ -603,6 +674,43 @@ def _toc_driven(
                 art["pages"] = [p for p in art["pages"] if p["page_num"] <= end_pdf]
                 art["page_last"] = end_pdf
     return articles
+
+
+def _confirm_loose_authors(anchors: List[dict], by_pn: Dict[int, dict]) -> None:
+    """Authors the TOC parser could not vouch for ("Viggo Lisz, Title": a
+    given name missing from the lexicon) are taken when the article's own
+    pages name them — a byline or running head on the start page or the
+    two pages after it."""
+    from .names import loose_name_prefix, surname_key, name_key
+    for a in anchors:
+        e = a["entry"]
+        if e.authors or e.is_review:
+            continue
+        cand = loose_name_prefix(e.raw_text or e.title)
+        if not cand:
+            continue
+        names, title = cand
+        keys = {surname_key(n) for n in names}
+        found = False
+        for pn in range(a["page"], a["page"] + 3):
+            pg = by_pn.get(pn)
+            if pg is None:
+                continue
+            for b in pg["blocks"]:
+                t = b.get("text") or ""
+                if b["type"] not in ("page-header", "text", "section-header") or len(t) > 80:
+                    continue
+                joined = re.sub(r"[^a-z]", "", name_key(t))
+                if (any(_similar_key(tok, k) for tok in _norm_tokens(t) for k in keys)
+                        or any(len(k) >= 6 and k in joined for k in keys)):
+                    found = True
+                    break
+            if found:
+                break
+        if found:
+            e.authors = list(names)
+            e.author = " / ".join(names)
+            e.title = title
 
 
 def _complete_reviewers_from_signatures(articles: List[dict], given) -> None:
@@ -756,6 +864,18 @@ def _heuristic(unified_pages: list, cfg: VolumeConfig) -> List[dict]:
 # Stage entry point
 # ---------------------------------------------------------------------------
 
+def _registry_for(cfg: VolumeConfig):
+    """The corpus person registry, unless the config turns it off
+    (``person_registry: false``) or names another file."""
+    from .persons import PersonRegistry, default_registry
+    opt = getattr(cfg, "person_registry", None)
+    if opt is False:
+        return None
+    if isinstance(opt, str) and opt:
+        return PersonRegistry.load(opt)
+    return default_registry()
+
+
 def detect_articles(unified_pages: list, cfg: VolumeConfig) -> Tuple[List[dict], Optional[TocStructure]]:
     """Detect article boundaries in ``unified_pages``.
 
@@ -770,6 +890,9 @@ def detect_articles(unified_pages: list, cfg: VolumeConfig) -> Tuple[List[dict],
         # Walk every TOC page (TOC blocks *and* the section headings Chandra
         # puts outside them), resolving names against the contributor list.
         resolver = find_contributors(unified_pages)
+        # The corpus registry runs last: a review's own signature
+        # ("Hans Englberger") beats a registry guess for "(Englberger)".
+        registry = _registry_for(cfg)
         tokens = collect_toc_tokens(unified_pages, cfg.toc_section_labels)
         toc = parse_toc_structure(
             tokens=tokens,
@@ -778,6 +901,19 @@ def detect_articles(unified_pages: list, cfg: VolumeConfig) -> Tuple[List[dict],
             resolver=resolver,
         )
         articles = _toc_driven(unified_pages, toc, cfg)
+        if articles and registry is not None:
+            # bylines and signatures may still leave initials ("A. Leidl")
+            res = lambda names: list(dict.fromkeys(registry.resolve(n, cfg.volume_year) for n in names))
+            for a in articles:
+                if a.get("authors"):
+                    a["authors"] = res(a["authors"])
+                    a["author"] = " / ".join(a["authors"])
+                if a.get("editors"):
+                    a["editors"] = res(a["editors"])
+                rv = a.get("review")
+                if rv:
+                    rv["authors"] = res(rv.get("authors") or [])
+                    rv["editors"] = res(rv.get("editors") or [])
         if articles:
             print(f"   article detection: TOC-driven ({len(toc.entries)} TOC entries → "
                   f"{sum(1 for a in articles if a['title'] != 'Frontmatter')} articles)")

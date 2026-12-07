@@ -66,12 +66,17 @@ class TocStructure:
     # Parsed sections, in document order, with their entries grouped.
     # Useful for the knowledge graph (each section becomes a node).
     sections:   List[Tuple[str, List[TocEntry]]] = field(default_factory=list)
+    # The "Inhaltsübersicht" of a work inside the volume (the annual
+    # bibliography, a register): ``{"title", "compiler", "pdf_page",
+    # "parts": [{"title", "page"}]}``. Its parts are no articles.
+    subtocs:    List[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
             "title":    self.title,
             "entries":  [e.as_dict() for e in self.entries],
             "sections": [(name, [e.as_dict() for e in es]) for name, es in self.sections],
+            "subtocs":  self.subtocs,
         }
 
 
@@ -90,6 +95,11 @@ _PAGE_MARKER = re.compile(
 _BARE_PAGE = re.compile(
     r"(?<=\S)\s+(\d{1,3})(?=\s+[A-ZÄÖÜ][\w'’\-]*\.?"
     r"(?:(?:\s+|,\s*|\s*/\s*)(?:[A-ZÄÖÜ][\w'’\-]*\.?|von|van|de|zu|der|und|u\.)){0,8}\s*:\s|\s*$)"
+)
+
+_BARE_PAGE_COMMA = re.compile(
+    r"(?<=\S)\s+(\d{1,3})(?=\s+[A-ZÄÖÜ][a-zäöüß'’\-]+\.?"
+    r"(?:\s+(?:[A-ZÄÖÜ][a-zäöüß'’\-]+\.?|[A-ZÄÖÜ]\.|von|van|de|zu)){1,3}\s*,\s)"
 )
 
 _BARE_NUM = re.compile(r"(?<=\S)\s+(\d{1,3})(?=\s+[A-ZÄÖÜ„»\"]|\s*$)")
@@ -114,7 +124,10 @@ def _insert_leaders_at_bare_pages(work: str, weak: bool = True) -> str:
         if before[-1:].isdigit() and not re.search(r"(?<!\d)\d{4}$", before):
             continue  # "1918/19 bis 1933" — only a year may precede the page
         strong = bool(_BARE_PAGE.match(work, m.start())) or (
-            before[-1:].isdigit() and not work[m.end():].strip()[:1].isdigit())
+            before[-1:].isdigit() and not work[m.end():].strip()[:1].isdigit()) or (
+            # older volumes: "… 327 Alois Riesinger, Neuerscheinungen …"
+            n >= max(5, last) and (not last or n - last <= 60)
+            and bool(_BARE_PAGE_COMMA.match(work, m.start())))
         if not strong:
             if not weak or n < max(5, last) or _NUM_CONTEXT.search(work[:m.start()]):
                 continue
@@ -290,9 +303,28 @@ def parse_toc_structure(
         elif tok["kind"] == "header":
             flush_section()
             current_section = section_label(tok["text"], known_lookup)
-        elif tok["kind"] == "skip" or _FRONTMATTER_LIST.match(tok["text"].strip()):
+        elif tok["kind"] == "subtoc":
+            structure.subtocs.append({"title": tok["text"], "compiler": tok.get("compiler", ""),
+                                      "pdf_page": tok.get("pdf_page"), "parts": []})
+        elif tok["kind"] == "sub":
+            if structure.subtocs:
+                page, _ = _parse_page(tok.get("page"))
+                structure.subtocs[-1]["parts"].append({"title": tok["text"], "page": page})
+        elif tok["kind"] in ("skip", "subheader") or _FRONTMATTER_LIST.match(tok["text"].strip()):
             continue
         else:  # entry
+            group = _reviewer_group(tok["text"], given)
+            if group:
+                # "(Rezensenten: Albrecht AIGN — Karl WILD — …)": the whole
+                # review section of an early volume, signed by its reviewers.
+                page, page_end = _parse_page(tok.get("page"))
+                label = current_section if is_review_section(current_section) else "Buchbesprechungen"
+                entry = TocEntry(raw_text=tok["text"], title=label, author=format_authors(group),
+                                 page=page, page_end=page_end, section=label,
+                                 authors=group)
+                structure.entries.append(entry)
+                current_section_entries.append(entry)
+                continue
             parsed = split_entry(tok["text"], given, known=known_keys,
                                  review_context=is_review_section(current_section))
             authors = list(parsed.authors)
@@ -308,6 +340,13 @@ def parse_toc_structure(
                                          allow_review=False)
                     authors = [resolver.resolve(a) for a in parsed.authors]
             page, page_end = _parse_page(tok.get("page"))
+            prev = structure.entries[-1] if structure.entries else None
+            if (not authors and prev is not None and prev.authors and not prev.is_review
+                    and _CONTINUATION.match(parsed.title)):
+                # "Teil III – Der König von Böhmen" continues the entry above
+                authors = list(prev.authors)
+                base = re.split(r"\s+(?:Teil|Folge)\s+[IVX\d]+\b", prev.title)[0].strip(" –-,")
+                parsed.title = f"{base} – {parsed.title}" if base else parsed.title
             section = current_section
             if tok.get("secondary") or _BIBLIOGRAPHY_TITLE.search(parsed.title):
                 section = "Bibliographie"
@@ -334,6 +373,29 @@ def parse_toc_structure(
     return structure
 
 
+_GROUP_SPLIT = re.compile(r"\s+[–—-]\s+|\s*;\s*")
+
+
+def _reviewer_group(text: str, given) -> Optional[List[str]]:
+    """Names of a TOC line that is nothing but a dash-separated list of
+    persons (the reviewers of an early volume's review section)."""
+    from .names import titlecase_name, looks_like_person, clean_name
+    t = re.sub(r"\s+", " ", text or "").strip()
+    t = re.sub(r"^\(?\s*(?:Rezen\w*|Besprechungen\s+von)\s*:?\s*", "", t, flags=re.I).strip(" ()")
+    parts = [clean_name(p) for p in _GROUP_SPLIT.split(t) if p.strip()]
+    if len(parts) < 2:
+        return None
+    names = []
+    for p in parts:
+        tc = " ".join(titlecase_name(w) if len(w) > 2 else w for w in p.split())
+        if re.fullmatch(r"(?:[A-ZÄÖÜ]\.?\s?){1,3}", tc):
+            continue   # "M. K." — initials only
+        if not looks_like_person(tc, given, strict=False):
+            return None
+        names.append(tc)
+    return names if len(names) >= 2 else None
+
+
 def _canon_label(s: str) -> str:
     s = re.sub(r"\s+", "", s).upper()
     return s.replace("Ä", "A").replace("Ö", "O").replace("Ü", "U").replace("ß", "S")
@@ -349,6 +411,9 @@ def section_label(text: str, known_lookup: Dict[str, str]) -> str:
         return label.title()
     return label
 
+
+# A TOC line continuing the entry above: "Teil III – …", "2. Folge".
+_CONTINUATION = re.compile(r"^(?:Teil|Folge|Fortsetzung)\s+[IVX\d]+\b|^[IVX]+\.\s+Teil\b|^\d+\.\s+(?:Teil|Folge)\b")
 
 # TOC lines that are front-matter lists, not articles.
 _FRONTMATTER_LIST = re.compile(
@@ -384,48 +449,232 @@ def _is_blank_page(page: dict) -> bool:
                                         "page-header", "page-footer"))
 
 
+# ---------------------------------------------------------------------------
+# Row-based reading of Chandra's TOC tables
+# ---------------------------------------------------------------------------
+#
+# Chandra returns almost every TOC block as an HTML table, one ``<tr>`` per
+# printed line: ``<td>Hans Huber, Titel .....</td><td>9</td>``. Reading the
+# rows keeps the entry / page-number pairing that the flattened ``text``
+# loses (there the page number of one entry and the first words of the next
+# run together). Rows of a list of plates ("12 | Altar … | Tafel VIII | 76")
+# are dropped, a line without a page number is the first line of a
+# multi-line entry and is joined to the next row.
+
+_TR = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
+_TD = re.compile(r"<t[dh][^>]*>(.*?)</t[dh]>", re.S | re.I)
+_PAGE_CELL = re.compile(r"^(\d{1,4})(?:\s*[\u2013\-]\s*(\d{1,4}))?$")
+_PLATE_CELL = re.compile(r"^(?:[}\])]?\s*(?:\.\s*)*)(?:tafel|taf\.|abb\.|textseite|bildteil)\b", re.I)
+_TRAILING_LEADERS = re.compile(r"(?:\s*(?:\.\s*){2,}|\s*…+)\s*$")
+_LEADERS_AND_PAGE = re.compile(r"^(?P<text>.*?)(?:\s*(?:\.\s*){2,}|\s*…+)\s*(?P<page>\d{1,4}(?:\s*[\u2013\-]\s*\d{1,4})?)\s*$")
+
+
+def _cell_text(c: str) -> str:
+    import html as _html
+    c = re.sub(r"<br\s*/?>", " ", c, flags=re.I)
+    c = re.sub(r"<[^>]+>", " ", c)
+    return re.sub(r"\s+", " ", _html.unescape(c)).strip().lstrip("|¦ ").strip()
+
+
+def toc_rows(block_html: str) -> List[List[str]]:
+    """The table rows of a TOC block as lists of cell texts."""
+    return [[_cell_text(c) for c in _TD.findall(tr)] for tr in _TR.findall(block_html or "")]
+
+
+def _is_caps_heading(t: str) -> bool:
+    letters = [c for c in t if c.isalpha()]
+    return (len(letters) >= 4 and all(c.isupper() for c in letters)
+            and len(t) <= 40 and not re.search(r"\d", t))
+
+
+def _is_subheading(t: str) -> bool:
+    """A short mixed-case line inside a section ("Anzeigen", "Rezensionen",
+    "Ortsnamenbücher:") — a grouping label, not an entry."""
+    t = t.strip()
+    return (bool(t) and len(t) <= 40 and "," not in t and not re.search(r"\d", t)
+            and len(t.split()) <= 4 and t[0].isupper())
+
+
+def tokens_from_toc_block(block: dict) -> List[dict]:
+    """Token stream (as :func:`parse_toc_text`) of one TOC block, read from
+    its table rows when Chandra gave a table."""
+    rows = toc_rows(block.get("html") or "")
+    if not rows:
+        return parse_toc_text(block.get("text") or "")
+    out: List[dict] = []
+    pending: List[str] = []
+
+    def flush_pending():
+        if pending:
+            text = " ".join(pending)
+            if not _is_subheading(text):
+                out.append({"kind": "entry", "text": text, "page": None})
+            pending.clear()
+
+    for cells in rows:
+        cells = [c for c in cells if c]
+        if not cells:
+            continue
+        if any(_PLATE_CELL.match(c) for c in cells):
+            pending.clear()
+            out.append({"kind": "skip", "text": " ".join(cells), "page": None})
+            continue
+        page = None
+        m = _PAGE_CELL.match(cells[-1])
+        if m and len(cells) >= 2:
+            page = cells[-1].replace(" ", "")
+            body = cells[:-1]
+            # a leading plate/figure number cell ("12 | Altar … | 76")
+            if len(body) >= 2 and re.fullmatch(r"\d{1,3}[a-z]?", body[0]):
+                out.append({"kind": "skip", "text": " ".join(cells), "page": None})
+                pending.clear()
+                continue
+            text = " ".join(body)
+        else:
+            text = " ".join(cells)
+            lm = _LEADERS_AND_PAGE.match(text)
+            if lm:
+                text, page = lm.group("text"), lm.group("page").replace(" ", "")
+        had_leaders = bool(_TRAILING_LEADERS.search(text))
+        text = _TRAILING_LEADERS.sub("", text).strip()
+        if not text:
+            continue
+        if page is None:
+            if _is_caps_heading(text) and not had_leaders:
+                flush_pending()
+                out.append({"kind": "header", "text": text, "page": None})
+            elif had_leaders:
+                # "Vorbemerkung . . . . ." whose number Chandra dropped
+                pending.append(text)
+                flush_pending()
+            elif _is_subheading(text) and not pending:
+                out.append({"kind": "subheader", "text": text.rstrip(":"), "page": None})
+            else:
+                pending.append(text)
+            continue
+        if pending:
+            text = " ".join(pending + [text])
+            pending.clear()
+        hm = _LEADING_HEADER.match(text)
+        if hm and len(hm.group(1)) >= 4:
+            out.append({"kind": "header", "text": hm.group(1).strip(), "page": None})
+            text = text[hm.end():].strip()
+        out.append({"kind": "entry", "text": text, "page": page})
+    flush_pending()
+    return out
+
+
+def _letters_key(text: str) -> str:
+    """"I N H A L T" → "inhalt"."""
+    return re.sub(r"[^a-zäöüß]", "", (text or "").lower())
+
+
+_MAIN_TOC_KEYS = {"inhalt", "inhaltsverzeichnis"}
+_SUB_TOC_KEYS = {"inhaltsübersicht", "inhaltsuebersicht", "inhaltsubersicht", "übersicht"}
+
+
+def _page_toc_role(page: dict) -> str:
+    """"main" (the volume's INHALT), "sub" (the bibliography's or a
+    register's own "Inhaltsübersicht") or "" for a TOC page with neither
+    heading (a continuation page or a list of plates)."""
+    for b in page["blocks"]:
+        if b["type"] not in ("section-header", "text", "page-header"):
+            continue
+        k = _letters_key(b.get("text") or "")
+        if k in _MAIN_TOC_KEYS:
+            return "main"
+        if k in _SUB_TOC_KEYS:
+            return "sub"
+    return ""
+
+
+def _sub_toc_heading(page: dict) -> Tuple[str, str]:
+    """Title and compiler of the work a sub-TOC page opens
+    ("Neuerscheinungen zur Geschichte …" / "Zusammengestellt von …")."""
+    title, compiler = "", ""
+    for b in page["blocks"]:
+        t = re.sub(r"\s+", " ", b.get("text") or "").strip()
+        if not t:
+            continue
+        if b["type"] == "table-of-contents" or _letters_key(t) in _SUB_TOC_KEYS:
+            break
+        m = re.match(r"^(?:zusammengestellt|bearbeitet|erstellt)\s+von\s+(.+?)\s*\*?\)?$", t, re.I)
+        if m:
+            compiler = m.group(1).strip(" *)")
+        elif b["type"] == "section-header" and not title and len(t) > 8:
+            title = t
+    return title, compiler
+
+
 def collect_toc_tokens(
     unified_pages: list,
     known_sections: Iterable[str] = (),
 ) -> List[dict]:
     """Build the TOC token stream from every block on the TOC pages.
 
-    Chandra often puts the section headings of a TOC page ("BUCHBESPRECHUNGEN")
-    into separate ``section-header`` blocks *outside* the ``table-of-contents``
-    block, so reading only the TOC blocks loses them and the reviews end up
-    filed under the previous section. Here the TOC pages are walked in
-    reading order: section headings become ``header`` tokens, TOC blocks are
-    tokenised with :func:`parse_toc_text`, and entries under a "Verzeichnis
-    der Abbildungen" heading (a list of plates, not articles) are skipped.
+    Three kinds of TOC page occur, at the front or at the back of a volume:
 
-    Only the *main* TOC run (the contiguous pages starting at the first TOC
-    page) contributes headings; later TOC blocks (e.g. the bibliography's
-    own "Inhaltsübersicht") only contribute entries, as before.
+    * the volume's own contents ("INHALT", sometimes letter-spaced) and its
+      continuation pages — the article inventory;
+    * lists of plates ("VERZEICHNIS DER ABBILDUNGEN") — skipped;
+    * the "Inhaltsübersicht" of the annual bibliography or of a register,
+      which lists the parts of *one* work. Its rows become ``sub`` tokens,
+      preceded by a ``subtoc`` token naming the work; they are no articles.
+
+    Chandra often puts the section headings of a TOC page
+    ("BUCHBESPRECHUNGEN") into ``section-header`` blocks *outside* the
+    ``table-of-contents`` block; on the main pages these become ``header``
+    tokens. Without any "INHALT" heading the first TOC page starts the
+    main run (the old behaviour).
     """
     known_lookup = {_canon_label(s): s.title() for s in known_sections}
     toc_pages = [p for p in unified_pages
                  if any(b["type"] == "table-of-contents" for b in p["blocks"])]
     if not toc_pages:
         return []
-    # The main TOC run: contiguous TOC pages, allowing blank pages between
-    # them (vol. 52 has a blank verso between INHALT and its continuation).
     by_pn = {p["page_num"]: p for p in unified_pages}
     toc_pns = {p["page_num"] for p in toc_pages}
-    main_run = {toc_pages[0]["page_num"]}
-    pn = toc_pages[0]["page_num"] + 1
+    roles = {p["page_num"]: _page_toc_role(p) for p in toc_pages}
+
+    mains = [pn for pn in sorted(toc_pns) if roles[pn] == "main"]
+    first_main = mains[0] if mains else next(
+        (pn for pn in sorted(toc_pns) if roles[pn] != "sub"), toc_pages[0]["page_num"])
+    # The main run: contiguous TOC pages after the INHALT page, allowing
+    # blank pages between them (vol. 52 has a blank verso between INHALT
+    # and its continuation); a sub-TOC page ends it.
+    main_run = {first_main}
+    pn = first_main + 1
     while pn in by_pn and (pn in toc_pns or _is_blank_page(by_pn[pn])):
         if pn in toc_pns:
+            if roles[pn] == "sub":
+                break
             main_run.add(pn)
         pn += 1
+    # Sub-TOC runs: a "sub" page and the TOC pages directly after it.
+    sub_of: Dict[int, int] = {}
+    for pn in sorted(toc_pns):
+        if roles[pn] == "sub":
+            sub_of[pn] = pn
+        elif pn - 1 in sub_of and pn not in main_run:
+            sub_of[pn] = sub_of[pn - 1]
 
     tokens: List[dict] = []
     for p in toc_pages:
-        in_main = p["page_num"] in main_run
+        pnum = p["page_num"]
+        in_main = pnum in main_run
+        in_sub = pnum in sub_of
+        if not (in_main or in_sub):
+            continue    # lists of plates and stray TOC-like blocks
+        if in_sub and sub_of[pnum] == pnum:
+            title, compiler = _sub_toc_heading(p)
+            tokens.append({"kind": "subtoc", "text": title, "compiler": compiler,
+                           "pdf_page": pnum, "page": None})
         skipping = False
         for b in p["blocks"]:
             text = (b.get("text") or "").strip()
             if b["type"] == "section-header" and in_main:
-                if _TOC_TITLE.match(text):
+                if _letters_key(text) in _MAIN_TOC_KEYS:
+                    skipping = False
                     if not any(t["kind"] == "title" for t in tokens):
                         tokens.append({"kind": "title", "text": text, "page": None})
                     continue
@@ -438,21 +687,20 @@ def collect_toc_tokens(
                 continue
             if b["type"] != "table-of-contents" or not text:
                 continue
-            for tok in parse_toc_text(text):
-                if tok["kind"] == "header" and _NON_ARTICLE_LISTS.search(tok["text"]):
+            for tok in tokens_from_toc_block(b):
+                if in_sub:
+                    if tok["kind"] == "entry":
+                        tokens.append({**tok, "kind": "sub"})
+                    continue
+                if tok["kind"] == "header" and (_NON_ARTICLE_LISTS.search(tok["text"])):
                     skipping = True
                     continue
                 if tok["kind"] == "header":
                     skipping = False
-                    if not in_main:
-                        continue
-                if tok["kind"] == "title" and (not in_main or
-                                               any(t["kind"] == "title" for t in tokens)):
+                if tok["kind"] == "title" and any(t["kind"] == "title" for t in tokens):
                     continue
                 if skipping and tok["kind"] == "entry":
                     tok = {**tok, "kind": "skip"}
-                elif not in_main and tok["kind"] == "entry":
-                    tok = {**tok, "secondary": True}
                 tokens.append(tok)
     return tokens
 
