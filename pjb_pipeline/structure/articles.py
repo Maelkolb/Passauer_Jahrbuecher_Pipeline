@@ -663,7 +663,7 @@ def _toc_driven(
             "title":      title,
             "author":     " / ".join(authors),
             "authors":    authors,
-            "section":    entry.section,
+            "section":    entry.section or cfg.default_section or "",
             "_start":     (a["page"], a["index"]),
             "start_block": by_pn[a["page"]]["blocks"][a["index"]]["id"]
                            if by_pn[a["page"]]["blocks"] else None,
@@ -812,6 +812,12 @@ def _assign_blocks(articles: List[dict], unified_pages: list, labels: Tuple[str,
             if len(blks) != len(full["blocks"]):
                 view["_partial"] = True
             view_pages.append(view)
+        # ensure pages are in scan order (page_num is the 1-based image
+        # index assigned sequentially by render); source images whose names
+        # sort out of acquisition order can otherwise produce a scrambled
+        # sequence that propagates unchanged through normalize → detect →
+        # wiki emit.
+        view_pages.sort(key=lambda p: p["page_num"])
         # drop leading/trailing pages that only hold running heads
         while view_pages and not any(b["type"] not in ("page-header", "page-footer")
                                      for b in view_pages[-1]["blocks"]):
