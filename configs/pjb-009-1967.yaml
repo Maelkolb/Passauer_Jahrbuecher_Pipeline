@@ -3,6 +3,7 @@ volume_number: 9
 volume_number_roman: "IX"
 volume_year: 1967
 output_root: "/home/karem/pjb_output"
+default_section: "Aufsätze"
 ocr:
   method: "vllm"
   vllm_url: "http://localhost:8000/v1"
