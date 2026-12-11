@@ -287,7 +287,7 @@ def parse_name_list(
     text = _ROLE_RE.sub(" ", text)
     text = _HONORIFIC_RE.sub("", text)
     text = text.replace("†", " ")
-    text = re.sub(r"\s+u\.\s?a\.(?=\s|$)", " ", text)    # "Max Udo Kasparek u. a." (et al.)
+    text = re.sub(r"\s+u\.\s?a\.?(?=\s|$)", " ", text)   # "Max Udo Kasparek u. a." (et al.; final . may be stripped)
     text = re.sub(r"\s+", " ", text).strip(" ,.;:")
     if not text:
         return None

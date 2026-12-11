@@ -118,6 +118,11 @@ class VolumeConfig:
         "VEREINSCHRONIK",
         "MITARBEITER",
     )
+    # Fallback section label for TOC entries that appear before any section
+    # header.  Older volumes (e.g. 1967) omit an explicit "AUFSÄTZE" heading;
+    # set this to "Aufsätze" in their YAML config so the articles still get a
+    # section assignment instead of an empty string.
+    default_section: Optional[str] = None
 
     # --- Misc -------------------------------------------------------------
     # Set False to skip the (expensive) per-page region cropping step.
