@@ -494,7 +494,8 @@ def _toc_driven(
         if pdf_page < min_pdf or pdf_page > max_pdf:
             continue
         found = None
-        for delta, need in ((0, 0.6), (1, 0.75), (-1, 0.75), (2, 0.8)):
+        for delta, need in ((0, 0.6), (1, 0.75), (-1, 0.75), (2, 0.8),
+                              (3, 0.85), (-2, 0.85)):
             pg = by_pn.get(pdf_page + delta)
             if pg is None:
                 continue
@@ -526,11 +527,31 @@ def _toc_driven(
                             "title_end": found[1].get("title_end", found[1]["title_index"]),
                             "byline": found[1]["byline"], "matched": True, "order": order})
         else:
-            # Title not found: start at the top of the page (old behaviour).
-            pg = by_pn[pdf_page]
-            idx = next((i for i, b in enumerate(pg["blocks"]) if b["type"] not in _NON_BODY), 0)
-            anchors.append({"entry": e, "page": pdf_page, "index": idx, "title_index": None,
-                            "byline": None, "matched": False, "order": order})
+            # Title not found.  Skip forward past pure figure/image pages
+            # (they usually belong to the preceding article's plates) and
+            # start at the first text block.
+            _FIG = frozenset(("figure", "image", "diagram"))
+            start_pn, idx = pdf_page, 0
+            for look_pn in range(pdf_page, pdf_page + 6):
+                pg = by_pn.get(look_pn)
+                if pg is None:
+                    continue
+                ti = next(
+                    (i for i, b in enumerate(pg["blocks"])
+                     if b["type"] not in _NON_BODY and b["type"] not in _FIG
+                     and (b.get("text") or "").strip()),
+                    None,
+                )
+                if ti is not None:
+                    start_pn, idx = look_pn, ti
+                    break
+            else:
+                pg = by_pn[pdf_page]
+                idx = next((i for i, b in enumerate(pg["blocks"])
+                            if b["type"] not in _NON_BODY), 0)
+            anchors.append({"entry": e, "page": start_pn, "index": idx,
+                            "title_index": None, "byline": None,
+                            "matched": False, "order": order})
     # A work with its own "Inhaltsübersicht" (the annual bibliography, a
     # register) that the volume TOC does not list starts on that page.
     for sub in getattr(toc, "subtocs", []) or []:
